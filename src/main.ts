@@ -30,6 +30,7 @@ const ensureDatabase = async (_context: Context, next: Next) => {
   await initializeSchema(sql);
   })();
   try {
+    
   await databaseReady;
   return next();
   } catch (error) {

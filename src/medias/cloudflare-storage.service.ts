@@ -1,6 +1,6 @@
 import { BadGatewayException, Inject, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 import type { MediaType } from './medias.service.js';
@@ -76,6 +76,23 @@ export class CloudflareStorageService {
     }
 
     return result.Body.transformToByteArray();
+  }
+
+  async objectExists(key: string): Promise<boolean> {
+    const bucket = this.config.getOrThrow<string>('CLOUDFLARE_R2_BUCKET');
+    try {
+      await this.createR2Client().send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+      return true;
+    } catch (error) {
+      if (error instanceof Error && (error.name === 'NotFound' || error.name === 'NoSuchKey')) {
+        return false;
+      }
+      if (typeof error === 'object' && error !== null && '$metadata' in error) {
+        const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+        if (status === 404) return false;
+      }
+      throw error;
+    }
   }
 
   async createUploadTarget(

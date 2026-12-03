@@ -11,4 +11,6 @@ import { TranscriptsService } from './transcripts.service.js';
   controllers: [MediasController],
   providers: [MediasService, CloudflareStorageService, PackageContentService, TranscriptsService],
 })
+
+
 export class MediasModule {}

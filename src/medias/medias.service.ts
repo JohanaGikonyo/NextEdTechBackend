@@ -4,6 +4,13 @@ import { ConfigService } from '@nestjs/config';
 import { NEON_CONNECTION } from '../database/database.module.js';
 
 export type MediaType = 'VIDEO' | 'H5P' | 'SCORM';
+export type MediaFeedOptions = {
+	limit: number;
+	offset: number;
+	type?: MediaType;
+	search?: string;
+	playableOnly?: boolean;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (id: string) => UUID.test(id);
@@ -64,6 +71,53 @@ export class MediasService {
 			ORDER BY created_at DESC
 		`;
 		return media.map((item) => this.withStreamUrls(item));
+	}
+
+	async findPage(options: MediaFeedOptions) {
+		const typeFilter = options.type ?? null;
+		const searchFilter = options.search?.trim() ? `%${options.search.trim()}%` : null;
+		const playableOnly = options.playableOnly ?? false;
+
+		const [items, [summary]] = await Promise.all([
+			this.sql`
+				SELECT id, title, type, provider, provider_id, status,
+				       original_filename, mime_type, size_bytes, cover_key, created_at, updated_at
+				FROM media
+				WHERE (${typeFilter}::text IS NULL OR type = ${typeFilter})
+				  AND (${searchFilter}::text IS NULL OR title ILIKE ${searchFilter})
+				  AND (${playableOnly} = false OR
+				       (provider = 'CLOUDFLARE_R2' AND type IN ('H5P', 'SCORM'))
+				       OR (provider = 'H5P_COM' AND type = 'H5P')
+				       OR (provider = 'CLOUDFLARE_STREAM' AND type = 'VIDEO' AND status = 'READY'))
+				ORDER BY created_at DESC, id DESC
+				LIMIT ${options.limit} OFFSET ${options.offset}
+			`,
+			this.sql`
+				SELECT
+					COUNT(*) FILTER (WHERE ${typeFilter}::text IS NULL OR type = ${typeFilter}) AS total,
+					COUNT(*) FILTER (WHERE type = 'VIDEO') AS "VIDEO",
+					COUNT(*) FILTER (WHERE type = 'H5P') AS "H5P",
+					COUNT(*) FILTER (WHERE type = 'SCORM') AS "SCORM"
+				FROM media
+				WHERE (${searchFilter}::text IS NULL OR title ILIKE ${searchFilter})
+				  AND (${playableOnly} = false OR
+				       (provider = 'CLOUDFLARE_R2' AND type IN ('H5P', 'SCORM'))
+				       OR (provider = 'H5P_COM' AND type = 'H5P')
+				       OR (provider = 'CLOUDFLARE_STREAM' AND type = 'VIDEO' AND status = 'READY'))
+			`,
+		]);
+
+		return {
+			items: items.map((item) => this.withStreamUrls(item)),
+			total: Number(summary?.total ?? 0),
+			counts: {
+				VIDEO: Number(summary?.VIDEO ?? 0),
+				H5P: Number(summary?.H5P ?? 0),
+				SCORM: Number(summary?.SCORM ?? 0),
+			},
+			limit: options.limit,
+			offset: options.offset,
+		};
 	}
 
 	/** Adds the Cloudflare Stream player and thumbnail URLs for MP4 lessons. */

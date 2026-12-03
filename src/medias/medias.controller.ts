@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Inject, Logger, NotFoundException, Param, Patch, Post, Put, Res } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, Inject, Logger, NotFoundException, Param, Patch, Post, Put, Query, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import { CloudflareStorageService } from './cloudflare-storage.service.js';
 import { MediasService } from './medias.service.js';
@@ -88,7 +88,7 @@ export class MediasController {
         originalFilename: input.filename,
         mimeType: input.contentType,
         sizeBytes: input.sizeBytes,
-        status: input.type === 'VIDEO' ? 'PROCESSING' : 'READY',
+        status: 'PROCESSING',
       });
 
       return { media, ...target };
@@ -105,8 +105,11 @@ export class MediasController {
 
   @Post(':id/complete')
   async completeUpload(@Param('id') id: string) {
+    const current = await this.findMediaOrThrow(id);
+    if (current.provider === 'CLOUDFLARE_R2' && !(await this.storageService.objectExists(current.provider_id))) {
+      throw new ConflictException('Upload was not found in R2. Check the bucket CORS settings and retry the upload.');
+    }
     const media = await this.mediasService.updateStatus(id, 'READY');
-    // Prepare the transcript in the background so it's ready when learners open the lesson.
     if (media) this.transcripts.start(media as { id: string; type: string; provider: string; provider_id: string });
     return media;
   }
@@ -145,6 +148,44 @@ export class MediasController {
   @Get()
   findAll() {
     return this.mediasService.findAll();
+  }
+
+  @Get('feed')
+  findFeed(
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+    @Query('type') type?: string,
+    @Query('search') search?: string,
+    @Query('playableOnly') playableOnly?: string,
+  ) {
+    const pageSize = limit === undefined ? 12 : Number(limit);
+    const pageOffset = offset === undefined ? 0 : Number(offset);
+    const normalizedType = type?.toUpperCase() ?? 'ALL';
+    const normalizedSearch = search?.trim() ?? '';
+
+    if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 50) {
+      throw new BadRequestException('limit must be an integer between 1 and 50');
+    }
+    if (!Number.isInteger(pageOffset) || pageOffset < 0) {
+      throw new BadRequestException('offset must be a non-negative integer');
+    }
+    if (!['ALL', 'VIDEO', 'H5P', 'SCORM'].includes(normalizedType)) {
+      throw new BadRequestException('type must be ALL, VIDEO, H5P or SCORM');
+    }
+    if (normalizedSearch.length > 200) {
+      throw new BadRequestException('search must be 200 characters or fewer');
+    }
+    if (playableOnly !== undefined && playableOnly !== 'true' && playableOnly !== 'false') {
+      throw new BadRequestException('playableOnly must be true or false');
+    }
+
+    return this.mediasService.findPage({
+      limit: pageSize,
+      offset: pageOffset,
+      type: normalizedType === 'ALL' ? undefined : normalizedType as MediaType,
+      search: normalizedSearch,
+      playableOnly: playableOnly === 'true',
+    });
   }
 
   @Get(':id/access')
@@ -283,7 +324,7 @@ export class MediasController {
     return this.packageContent.describe(media);
   }
 
-  @Get(':id/content/:path{.+}')
+  @Get(':id/content/*path')
   async packageFile(
     @Param('id') id: string,
     @Param('path') path: string | string[],
