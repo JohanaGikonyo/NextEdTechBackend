@@ -1,8 +1,18 @@
 import { AbstractHttpAdapter } from '@nestjs/core';
 import { Hono } from 'hono';
 
-function createReq(c: any) {
+function createReq(c: any, wildcardParam?: { name: string; prefixSegments: number }) {
   const req = c.req;
+  const params = req.param();
+  if (wildcardParam) {
+    params[wildcardParam.name] = req.path
+      .split('/')
+      .filter(Boolean)
+      .slice(wildcardParam.prefixSegments)
+      .map(decodeURIComponent)
+      .join('/');
+  }
+
   return {
     method: req.method,
     url: req.url,
@@ -10,7 +20,7 @@ function createReq(c: any) {
     headers: req.header,
     header: req.header,
     query: req.query(),
-    params: req.param(),
+    params,
     body: undefined as any,
     raw: c.req.raw,
     originalUrl: req.url,
@@ -121,9 +131,9 @@ function createRes(c: any) {
   return res;
 }
 
-function wrapHandler(handler: any) {
+function wrapHandler(handler: any, wildcardParam?: { name: string; prefixSegments: number }) {
   return async (c: any) => {
-    const req = createReq(c);
+    const req = createReq(c, wildcardParam);
 
     if (['POST', 'PUT', 'PATCH'].includes(req.method)) {
       try {
@@ -174,7 +184,12 @@ export class HonoAdapter extends AbstractHttpAdapter {
 
   get(pathOrHandler: any, handler?: any): void {
     const path = typeof pathOrHandler === 'string' ? pathOrHandler : '*';
-    this.getInstance().get(path, wrapHandler(handler || pathOrHandler));
+    const wildcard = /\*([A-Za-z0-9_]+)$/.exec(path);
+    const routePath = wildcard ? `${path.slice(0, wildcard.index)}*` : path;
+    const wildcardParam = wildcard
+      ? { name: wildcard[1], prefixSegments: path.slice(0, wildcard.index).split('/').filter(Boolean).length }
+      : undefined;
+    this.getInstance().get(routePath, wrapHandler(handler || pathOrHandler, wildcardParam));
   }
 
   post(pathOrHandler: any, handler?: any): void {
