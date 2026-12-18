@@ -86,7 +86,7 @@ export class MediasService {
 				WHERE (${typeFilter}::text IS NULL OR type = ${typeFilter})
 				  AND (${searchFilter}::text IS NULL OR title ILIKE ${searchFilter})
 				  AND (${playableOnly} = false OR
-				       (provider = 'CLOUDFLARE_R2' AND type IN ('H5P', 'SCORM'))
+				       (provider = 'CLOUDFLARE_R2' AND type IN ('H5P', 'SCORM') AND status = 'READY')
 				       OR (provider = 'H5P_COM' AND type = 'H5P')
 				       OR (provider = 'CLOUDFLARE_STREAM' AND type = 'VIDEO' AND status = 'READY'))
 				ORDER BY created_at DESC, id DESC
@@ -101,7 +101,7 @@ export class MediasService {
 				FROM media
 				WHERE (${searchFilter}::text IS NULL OR title ILIKE ${searchFilter})
 				  AND (${playableOnly} = false OR
-				       (provider = 'CLOUDFLARE_R2' AND type IN ('H5P', 'SCORM'))
+				       (provider = 'CLOUDFLARE_R2' AND type IN ('H5P', 'SCORM') AND status = 'READY')
 				       OR (provider = 'H5P_COM' AND type = 'H5P')
 				       OR (provider = 'CLOUDFLARE_STREAM' AND type = 'VIDEO' AND status = 'READY'))
 			`,

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
 import { CloudflareStorageService } from './cloudflare-storage.service.js';
+import { entryDataOffset, readZipEntry, readZipIndex, type RangeReader, type ZipEntry } from './package-zip.js';
 
 interface PackageMedia {
   id: string;
@@ -20,17 +21,42 @@ export type PackageDescription =
   | { kind: 'HTML'; launch: string };
 
 const READY_MARKER = '.extracted';
-type PackageEntries = Record<string, Uint8Array>;
+
+/** One file of a package, readable by byte range. */
+export interface PackageFile {
+  size: number;
+  /** Reads bytes `start`..`end` (inclusive). */
+  read(start: number, end: number): Promise<Uint8Array>;
+  /** Streams bytes `start`..`end` (inclusive) as they arrive; set for large files kept in R2. */
+  stream?(start: number, end: number): Promise<ReadableStream<Uint8Array>>;
+}
+
+interface PackageIndex {
+  size: number;
+  entries: Map<string, ZipEntry>;
+  read: RangeReader;
+  stream(start: number, end: number): Promise<ReadableStream<Uint8Array>>;
+  dataOffsets: Map<string, Promise<number>>;
+}
+
+/** Stored (uncompressed) files above this size are streamed from R2 by range, not held in memory. */
+const STREAM_FROM_R2_ABOVE = 1024 * 1024;
 
 /**
- * Unzips H5P / SCORM packages stored in R2 into a local cache so their
- * individual files can be served to the browser players.
+ * Serves files from H5P / SCORM packages stored in R2. Only the ZIP's
+ * directory and the files a player asks for are downloaded (by byte range),
+ * so a large package starts playing without downloading all of it first.
  */
 @Injectable()
 export class PackageContentService {
   private readonly cacheRoot: string;
   private readonly inFlight = new Map<string, Promise<string>>();
-  private readonly entryCache = new Map<string, Promise<PackageEntries>>();
+  private readonly indexCache = new Map<string, Promise<PackageIndex>>();
+  /** Recently read files, least recently used first. */
+  private readonly fileCache = new Map<string, Promise<Uint8Array>>();
+  private readonly fileCacheSizes = new Map<string, number>();
+  private fileCacheBytes = 0;
+  private readonly fileCacheLimit: number;
   private readonly embedCache = new Map<
     string,
     { value: { kind: 'H5P_COM'; video: string | null; image: string | null }; expires: number }
@@ -43,82 +69,131 @@ export class PackageContentService {
     this.cacheRoot = resolve(
       this.config.get<string>('PACKAGE_CACHE_DIR') ?? join(tmpdir(), 'nextedtech-packages'),
     );
+    this.fileCacheLimit =
+      Number(this.config.get<string>('PACKAGE_FILE_CACHE_MB') ?? 64) * 1024 * 1024;
   }
 
   /** How to launch the package, plus its main video (used for the thumbnail). */
   async describe(media: PackageMedia): Promise<PackageDescription & { video: string | null }> {
-    const entries = await this.ensureEntries(media);
-    const launch = this.describeLaunchEntries(media, entries);
-    return { ...launch, video: findMainVideoEntries(media.type, entries) };
+    const index = await this.ensureIndex(media);
+    const text = (name: string) => this.readText(media.id, index, name);
+    const launch = await describeLaunchEntries(media, index.entries, text);
+    return { ...launch, video: await findMainVideoEntries(media.type, index.entries, text) };
   }
 
-  /** Reads a package asset without relying on a local filesystem. */
-  async readPackageFile(media: PackageMedia, relativePath: string): Promise<Uint8Array> {
+  /** Opens one package file for reading, without downloading the whole package. */
+  async openPackageFile(media: PackageMedia, relativePath: string): Promise<PackageFile> {
     const normalized = relativePath.replace(/^\/+/, '');
     if (!normalized || normalized.split('/').some((part) => part === '..' || part === '.')) {
       throw new BadRequestException('Invalid path');
     }
 
-    const entries = await this.ensureEntries(media);
-    const file = entries[normalized];
-    if (!file) throw new NotFoundException(`${relativePath} is not in this package`);
-    return file;
+    const index = await this.ensureIndex(media);
+    const entry = index.entries.get(normalized);
+    if (!entry) throw new NotFoundException(`${relativePath} is not in this package`);
+
+    // Large stored files (usually videos): map each requested range straight to R2.
+    if (entry.method === 0 && !entry.encrypted && entry.size > STREAM_FROM_R2_ABOVE) {
+      const offset = await this.dataOffset(index, entry);
+      return {
+        size: entry.size,
+        read: (start, end) => index.read(offset + start, offset + end),
+        stream: (start, end) => index.stream(offset + start, offset + end),
+      };
+    }
+
+    const data = await this.readEntry(media.id, index, entry);
+    return { size: data.byteLength, read: async (start, end) => data.subarray(start, end + 1) };
   }
 
-  private async ensureEntries(media: PackageMedia): Promise<PackageEntries> {
+  private ensureIndex(media: PackageMedia): Promise<PackageIndex> {
     if (media.provider !== 'CLOUDFLARE_R2' || (media.type !== 'H5P' && media.type !== 'SCORM')) {
       throw new BadRequestException('Only H5P and SCORM packages stored in R2 can be played');
     }
 
-    let pending = this.entryCache.get(media.id);
+    let pending = this.indexCache.get(media.id);
     if (!pending) {
-      pending = this.loadEntries(media).catch((error) => {
-        this.entryCache.delete(media.id);
+      pending = this.loadIndex(media).catch((error) => {
+        this.indexCache.delete(media.id);
         throw error;
       });
-      this.entryCache.set(media.id, pending);
+      this.indexCache.set(media.id, pending);
     }
     return pending;
   }
 
-  private async loadEntries(media: PackageMedia): Promise<PackageEntries> {
-    const archive = await this.storage.downloadObject(media.provider_id);
-    return unzipSync(archive);
+  private async loadIndex(media: PackageMedia): Promise<PackageIndex> {
+    const key = media.provider_id;
+    const read: RangeReader = (start, end) => this.storage.downloadRange(key, start, end);
+    const size = await this.storage.objectSize(key).catch((error: unknown) => {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (status === 404) {
+        throw new NotFoundException("This lesson's file isn't in storage (its upload may not have finished)");
+      }
+      throw error;
+    });
+    let entries: Map<string, ZipEntry>;
+    try {
+      entries = await readZipIndex(read, size);
+    } catch (error) {
+      throw new BadRequestException(
+        `This package could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const index: PackageIndex = {
+      size,
+      entries,
+      read,
+      stream: (start, end) => this.storage.streamRange(key, start, end),
+      dataOffsets: new Map(),
+    };
+    return index;
   }
 
-  private describeLaunchEntries(media: PackageMedia, entries: PackageEntries): PackageDescription {
-    if (media.type === 'H5P') {
-      const h5pJson = decodeEntry(entries['h5p.json']);
-      if (!h5pJson) {
-        throw new BadRequestException('This file is not a valid .h5p package (h5p.json missing)');
-      }
-      const parsed = JSON.parse(h5pJson) as { title?: string; mainLibrary?: string };
-      return { kind: 'H5P', title: parsed.title ?? null, mainLibrary: parsed.mainLibrary ?? null };
+  private dataOffset(index: PackageIndex, entry: ZipEntry): Promise<number> {
+    let offset = index.dataOffsets.get(entry.name);
+    if (!offset) {
+      offset = entryDataOffset(index.read, entry);
+      offset.catch(() => index.dataOffsets.delete(entry.name));
+      index.dataOffsets.set(entry.name, offset);
+    }
+    return offset;
+  }
+
+  /** Reads a whole file, keeping recently used ones in a size-limited memory cache. */
+  private readEntry(mediaId: string, index: PackageIndex, entry: ZipEntry): Promise<Uint8Array> {
+    const cacheKey = `${mediaId}\n${entry.name}`;
+    const cached = this.fileCache.get(cacheKey);
+    if (cached) {
+      // Move to the most recently used end.
+      this.fileCache.delete(cacheKey);
+      this.fileCache.set(cacheKey, cached);
+      return cached;
     }
 
-    const roots = new Set<string>(['']);
-    for (const name of Object.keys(entries)) {
-      const slash = name.indexOf('/');
-      if (slash > 0) roots.add(`${name.slice(0, slash)}/`);
-    }
-    for (const root of roots) {
-      const manifest = decodeEntry(entries[`${root}imsmanifest.xml`]);
-      if (manifest) {
-        const { version, launch } = parseScormManifest(manifest);
-        return { kind: 'SCORM', version, launch: `${root}${launch}` };
-      }
-    }
+    const pending = this.dataOffset(index, entry).then((offset) => readZipEntry(index.read, entry, offset));
+    if (entry.size > this.fileCacheLimit) return pending;
 
-    for (const root of roots) {
-      for (const page of ['index.html', 'index_scorm.html', 'story.html']) {
-        if (entries[`${root}${page}`]) return { kind: 'HTML', launch: `${root}${page}` };
-      }
+    this.fileCache.set(cacheKey, pending);
+    this.fileCacheSizes.set(cacheKey, entry.size);
+    this.fileCacheBytes += entry.size;
+    pending.catch(() => this.forgetFile(cacheKey));
+    for (const key of this.fileCache.keys()) {
+      if (this.fileCacheBytes <= this.fileCacheLimit) break;
+      this.forgetFile(key);
     }
+    return pending;
+  }
 
-    throw new BadRequestException(
-      'This ZIP has neither imsmanifest.xml nor index.html. ' +
-        'Publish it from Captivate as SCORM 1.2/2004 or HTML5.',
-    );
+  private forgetFile(cacheKey: string) {
+    if (!this.fileCache.delete(cacheKey)) return;
+    this.fileCacheBytes -= this.fileCacheSizes.get(cacheKey) ?? 0;
+    this.fileCacheSizes.delete(cacheKey);
+  }
+
+  private async readText(mediaId: string, index: PackageIndex, name: string): Promise<string | null> {
+    const entry = index.entries.get(name);
+    return entry ? new TextDecoder().decode(await this.readEntry(mediaId, index, entry)) : null;
   }
 
   private async describeLaunch(media: PackageMedia, dir: string): Promise<PackageDescription> {
@@ -198,7 +273,10 @@ export class PackageContentService {
   /** Forgets everything cached for a lesson (unpacked files, embed lookups). */
   async evict(mediaId: string): Promise<void> {
     this.embedCache.delete(mediaId);
-    this.entryCache.delete(mediaId);
+    this.indexCache.delete(mediaId);
+    for (const key of [...this.fileCache.keys()]) {
+      if (key.startsWith(`${mediaId}\n`)) this.forgetFile(key);
+    }
     await this.inFlight.get(mediaId)?.catch(() => undefined);
     await rm(join(this.cacheRoot, mediaId), { recursive: true, force: true });
   }
@@ -259,13 +337,60 @@ const VIDEO_FILE = /\.(mp4|m4v|webm|mov)$/i;
 const CAPTIONS_FILE = /\.(vtt|srt)$/i;
 const isRemote = (value: string) => /^[a-z]+:\/\//i.test(value);
 
-function decodeEntry(entry: Uint8Array | undefined): string | null {
-  return entry ? new TextDecoder().decode(entry) : null;
+type ReadText = (name: string) => Promise<string | null>;
+
+async function describeLaunchEntries(
+  media: PackageMedia,
+  entries: Map<string, ZipEntry>,
+  readText: ReadText,
+): Promise<PackageDescription> {
+  if (media.type === 'H5P') {
+    const h5pJson = await readText('h5p.json');
+    if (!h5pJson) {
+      throw new BadRequestException('This file is not a valid .h5p package (h5p.json missing)');
+    }
+    const parsed = JSON.parse(h5pJson) as { title?: string; mainLibrary?: string };
+    return { kind: 'H5P', title: parsed.title ?? null, mainLibrary: parsed.mainLibrary ?? null };
+  }
+
+  // Zips made by compressing the publish folder put everything one level down.
+  const roots = new Set<string>(['']);
+  for (const name of entries.keys()) {
+    const slash = name.indexOf('/');
+    if (slash > 0) roots.add(`${name.slice(0, slash)}/`);
+  }
+  for (const root of roots) {
+    const manifest = await readText(`${root}imsmanifest.xml`);
+    if (manifest) {
+      const { version, launch } = parseScormManifest(manifest);
+      return { kind: 'SCORM', version, launch: `${root}${launch}` };
+    }
+  }
+
+  // No manifest: a plain HTML5 publish. It plays, but cannot report progress.
+  for (const root of roots) {
+    for (const page of ['index.html', 'index_scorm.html', 'story.html']) {
+      if (entries.has(`${root}${page}`)) return { kind: 'HTML', launch: `${root}${page}` };
+    }
+  }
+
+  throw new BadRequestException(
+    'This ZIP has neither imsmanifest.xml nor index.html. ' +
+      'Publish it from Captivate as SCORM 1.2/2004 or HTML5.',
+  );
 }
 
-function findMainVideoEntries(type: string, entries: PackageEntries): string | null {
+/**
+ * H5P: the first local video referenced by content.json (e.g. Interactive Video).
+ * SCORM/HTML: the largest video file in the package.
+ */
+async function findMainVideoEntries(
+  type: string,
+  entries: Map<string, ZipEntry>,
+  readText: ReadText,
+): Promise<string | null> {
   if (type === 'H5P') {
-    const content = decodeEntry(entries['content/content.json']);
+    const content = await readText('content/content.json');
     if (!content) return null;
     const found: string[] = [];
     const walk = (value: unknown): void => {
@@ -279,11 +404,11 @@ function findMainVideoEntries(type: string, entries: PackageEntries): string | n
     return found[0] ? `content/${found[0]}` : null;
   }
 
-  const candidates = Object.keys(entries).filter((name) => VIDEO_FILE.test(name));
-  return candidates.reduce<string | null>((largest, name) => {
-    if (!largest || entries[name].byteLength > entries[largest].byteLength) return name;
-    return largest;
-  }, null);
+  let largest: ZipEntry | null = null;
+  for (const entry of entries.values()) {
+    if (VIDEO_FILE.test(entry.name) && (!largest || entry.size > largest.size)) largest = entry;
+  }
+  return largest?.name ?? null;
 }
 
 /**

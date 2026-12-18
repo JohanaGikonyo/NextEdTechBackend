@@ -69,7 +69,7 @@ function createRes(c: any) {
       return this;
     },
     send(data: any) {
-      if (typeof data === 'string' || data instanceof ArrayBuffer || data instanceof Uint8Array) {
+      if (typeof data === 'string' || data instanceof ArrayBuffer || data instanceof Uint8Array || data instanceof ReadableStream) {
         body = data;
       } else if (data === null || data === undefined) {
         body = '';
