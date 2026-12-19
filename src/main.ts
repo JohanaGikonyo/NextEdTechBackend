@@ -39,7 +39,11 @@ const ensureDatabase = async (_context: Context, next: Next) => {
   if (!databaseUrl) throw new Error('DATABASE_URL is not configured');
   const sql = neon(databaseUrl);
   await initializeSchema(sql);
-  })();
+  })().catch((error: unknown) => {
+    // Try again on the next request rather than failing every request from now on.
+    databaseReady = undefined;
+    throw error;
+  });
   try {
     
   await databaseReady;
