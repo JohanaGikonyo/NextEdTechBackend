@@ -1,9 +1,10 @@
 import type { Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { CloudflareStorageService } from './cloudflare-storage.service.js';
-import { MediasController } from './medias.controller.js';
+import { MediasController, useStreamVideo } from './medias.controller.js';
 import { MediasService } from './medias.service.js';
 import { PackageContentService } from './package-content.service.js';
+import { PackageStreamService } from './package-stream.service.js';
 import { TranscriptsService } from './transcripts.service.js';
 
 const media = {
@@ -24,6 +25,7 @@ function createController(file: Uint8Array) {
       }),
     } as unknown as PackageContentService,
     {} as unknown as TranscriptsService,
+    {} as unknown as PackageStreamService,
   );
 }
 
@@ -80,5 +82,33 @@ describe('MediasController packageFile', () => {
     expect(state.statusCode).toBe(416);
     expect(state.headers.get('content-range')).toBe('bytes */10');
     expect(state.body).toBe('');
+  });
+});
+
+describe('useStreamVideo', () => {
+  const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+  const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes));
+
+  it('points the interactive video at the Stream playlist, keeping other files', () => {
+    const content = encode({
+      interactiveVideo: {
+        video: {
+          files: [{ path: 'videos/clip.mp4', mime: 'video/mp4' }],
+          textTracks: { videoTrack: [{ track: { path: 'files/captions.vtt' } }] },
+        },
+      },
+    });
+
+    const result = decode(useStreamVideo(content, 'content/videos/clip.mp4', 'https://stream.example/abc/manifest/video.m3u8'));
+
+    expect(result.interactiveVideo.video.files).toEqual([
+      { path: 'https://stream.example/abc/manifest/video.m3u8', mime: 'video/mp4' },
+    ]);
+    expect(result.interactiveVideo.video.textTracks.videoTrack[0].track.path).toBe('files/captions.vtt');
+  });
+
+  it('leaves content.json untouched when the video is not referenced', () => {
+    const content = encode({ other: { path: 'videos/other.mp4' } });
+    expect(useStreamVideo(content, 'content/videos/clip.mp4', 'https://x/video.m3u8')).toBe(content);
   });
 });

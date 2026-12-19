@@ -320,6 +320,36 @@ export class CloudflareStorageService {
     await this.createR2Client().send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
   }
 
+  /** Asks Cloudflare Stream to fetch a video from a public URL. Returns the new video's id. */
+  async copyStreamFromUrl(url: string, name: string): Promise<string> {
+    const result = await this.streamApi<{ uid: string }>('copy', '', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, meta: { name } }),
+    });
+    return result.uid;
+  }
+
+  /** Whether Stream has finished preparing a video, or failed to. */
+  async getStreamVideoState(uid: string): Promise<{ ready: boolean; failed: string | null }> {
+    const video = await this.streamApi<{
+      readyToStream?: boolean;
+      status?: { state?: string; errorReasonText?: string; errorReasonCode?: string };
+    }>(uid);
+    const failed = video.status?.state === 'error'
+      ? video.status.errorReasonText || video.status.errorReasonCode || 'Cloudflare Stream could not process the video'
+      : null;
+    return { ready: Boolean(video.readyToStream), failed };
+  }
+
+  /** Adaptive (HLS) playlist of a Stream video: the player picks the quality for the connection. */
+  streamHlsUrl(uid: string): string {
+    const customerCode = this.config.get<string>('CLOUDFLARE_STREAM_CUSTOMER_CODE');
+    return customerCode
+      ? `https://customer-${customerCode}.cloudflarestream.com/${uid}/manifest/video.m3u8`
+      : `https://videodelivery.net/${uid}/manifest/video.m3u8`;
+  }
+
   async deleteStreamVideo(uid: string): Promise<void> {
     await this.streamApi<unknown>(uid, '', { method: 'DELETE' }).catch((error: unknown) => {
       if (error instanceof StreamApiError && error.status === 404) return; // already gone
@@ -348,7 +378,7 @@ export class CloudflareStorageService {
    * Starts a resumable (tus) Stream upload and returns its one-time upload URL.
    * The browser then sends the video in chunks, retrying any chunk that fails.
    */
-  private async createStreamTusUpload(filename: string, sizeBytes: number): Promise<UploadTarget> {
+  async createStreamTusUpload(filename: string, sizeBytes: number): Promise<UploadTarget> {
     const accountId = this.config.get<string>('CLOUDFLARE_ACCOUNT_ID');
     const token = this.config.get<string>('CLOUDFLARE_STREAM_TOKEN');
     const customerCode = this.config.get<string>('CLOUDFLARE_STREAM_CUSTOMER_CODE');

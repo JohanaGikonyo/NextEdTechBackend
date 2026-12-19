@@ -70,6 +70,14 @@ export async function initializeDatabase(sql: NeonQueryFunction<false, false>): 
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`;
   await sql`ALTER TABLE media_transcripts ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ`;
+  await sql`CREATE TABLE IF NOT EXISTS media_stream_videos (
+    media_id UUID PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    uid TEXT,
+    video_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`;
 }
 
 @Global()

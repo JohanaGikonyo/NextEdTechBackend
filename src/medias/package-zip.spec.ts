@@ -1,4 +1,5 @@
 import { strToU8, zipSync } from 'fflate';
+import { crc32 } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { entryDataOffset, readZipEntry, readZipIndex } from './package-zip.js';
 
@@ -22,6 +23,9 @@ describe('package-zip', () => {
     expect([...entries.keys()].sort()).toEqual(['content/empty.txt', 'content/videos/clip.mp4', 'h5p.json']);
     expect(entries.get('h5p.json')?.method).toBe(8);
     expect(entries.get('content/videos/clip.mp4')?.method).toBe(0);
+    // The content fingerprint used to share cached files between packages.
+    expect(entries.get('h5p.json')?.crc32).toBe(crc32(json));
+    expect(entries.get('content/videos/clip.mp4')?.crc32).toBe(crc32(video));
 
     expect(await readZipEntry(read, entries.get('h5p.json')!)).toEqual(json);
     expect(await readZipEntry(read, entries.get('content/videos/clip.mp4')!)).toEqual(video);

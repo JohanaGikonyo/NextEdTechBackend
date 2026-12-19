@@ -5,6 +5,7 @@ import { MediasService } from './medias.service.js';
 import type { CreateMediaInput, MediaType } from './medias.service.js';
 import { parseByteRange } from './package-byte-range.js';
 import { PackageContentService } from './package-content.service.js';
+import { PackageStreamService } from './package-stream.service.js';
 import { cleanEditedSegments, type TranscriptSegment } from './transcript-format.js';
 import { TranscriptsService } from './transcripts.service.js';
 
@@ -33,6 +34,38 @@ async function sendStream(res: Response, stream: ReadableStream<Uint8Array>) {
   res.on('close', () => body.destroy());
   body.on('error', () => res.destroy());
   body.pipe(res);
+}
+
+/**
+ * Points an H5P content.json at the Stream version of its video: every file
+ * entry whose path is the package's video gets the Stream playlist instead.
+ * The type stays video/mp4 so H5P's player accepts it; the site's player
+ * script plays the playlist with adaptive quality.
+ */
+export function useStreamVideo(content: Uint8Array, videoPath: string, hlsUrl: string): Uint8Array {
+  const relative = videoPath.replace(/^content\//, '');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(content));
+  } catch {
+    return content;
+  }
+  let replaced = false;
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      value.forEach(walk);
+    } else if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      if (record.path === relative) {
+        record.path = hlsUrl;
+        record.mime = 'video/mp4';
+        replaced = true;
+      }
+      Object.values(record).forEach(walk);
+    }
+  };
+  walk(parsed);
+  return replaced ? new TextEncoder().encode(JSON.stringify(parsed)) : content;
 }
 
 /** Accepts an H5P.com activity URL and returns its /embed URL. */
@@ -97,6 +130,7 @@ export class MediasController {
     @Inject(CloudflareStorageService) private readonly storageService: CloudflareStorageService,
     @Inject(PackageContentService) private readonly packageContent: PackageContentService,
     @Inject(TranscriptsService) private readonly transcripts: TranscriptsService,
+    @Inject(PackageStreamService) private readonly packageStream: PackageStreamService,
   ) {}
 
   @Post('upload-url')
@@ -180,7 +214,11 @@ export class MediasController {
       throw new ConflictException('Upload was not found in R2. Check the bucket CORS settings and retry the upload.');
     }
     const media = await this.mediasService.updateStatus(id, 'READY');
-    if (media) this.transcripts.start(media as { id: string; type: string; provider: string; provider_id: string });
+    if (media) {
+      const uploaded = media as { id: string; type: string; provider: string; provider_id: string };
+      this.transcripts.start(uploaded);
+      this.packageStream.start(uploaded);
+    }
     return media;
   }
 
@@ -341,9 +379,14 @@ export class MediasController {
 
   @Delete(':id')
   async remove(@Param('id') id: string) {
+    // Read before the lesson (and with it this record) is deleted.
+    const streamVideoUid = await this.packageStream.forget(id);
     const media = await this.mediasService.remove(id);
     this.packageMediaCache.delete(id);
     if (!media) throw new NotFoundException('Media not found');
+    if (streamVideoUid) {
+      void this.cleanUp(`Stream copy of ${id}'s video`, () => this.storageService.deleteStreamVideo(streamVideoUid));
+    }
 
     // The lesson is gone from the library now; clean up its stored files in the background.
     void this.cleanUp(`cache of ${id}`, () => this.packageContent.evict(id));
@@ -403,10 +446,23 @@ export class MediasController {
     @Res() res: Response,
   ) {
     const relativePath = Array.isArray(path) ? path.join('/') : path;
-    const file = await this.packageContent.openPackageFile(
-      await this.findPackageMedia(id),
-      relativePath,
-    );
+    const media = await this.findPackageMedia(id);
+    const file = await this.packageContent.openPackageFile(media, relativePath);
+
+    if (relativePath === 'content/content.json' && PackageStreamService.supports(media)) {
+      // Once Stream has the lesson's video ready, play it from there (adaptive
+      // quality, served near the learner) instead of from inside the package.
+      const streamVideo = await this.packageStream.readyVideo(media).catch(() => null);
+      const content = await file.read(0, file.size - 1);
+      const body = streamVideo ? useStreamVideo(content, streamVideo.videoPath, streamVideo.hlsUrl) : content;
+      res.setHeader('Content-Type', packageContentType(relativePath));
+      // Changes when the Stream version becomes ready, so always revalidate.
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Content-Length', String(body.byteLength));
+      res.send(body);
+      return;
+    }
+
     const rangeHeader = request.raw?.headers.get('range') ?? request.headers.range;
     const requested = rangeHeader ? parseByteRange(rangeHeader, file.size) : null;
     // Send long ranges (e.g. a video's "bytes=0-") in chunks; the player asks for the rest.
@@ -444,7 +500,31 @@ export class MediasController {
     }
 
     res.setHeader('Content-Length', String(file.size));
+    if (file.stream && file.size > 0) {
+      // A whole large file (e.g. Stream fetching the video): stream it rather than hold it in memory.
+      await sendStream(res, await file.stream(0, file.size - 1));
+      return;
+    }
     res.send(file.size > 0 ? await file.read(0, file.size - 1) : new Uint8Array(0));
+  }
+
+  /** Where the lesson's video is in moving to Cloudflare Stream (H5P lessons). */
+  @Get(':id/stream-video')
+  async streamVideo(@Param('id') id: string) {
+    const media = await this.findMediaOrThrow(id);
+    await this.packageStream.readyVideo(media).catch(() => null); // refreshes PROCESSING → READY
+    return (await this.packageStream.get(id)) ?? { media_id: id, status: null };
+  }
+
+  /** Sends (or re-sends) an H5P lesson's video to Cloudflare Stream, e.g. for lessons uploaded earlier. */
+  @Post(':id/stream-video')
+  async sendToStream(@Param('id') id: string) {
+    const media = await this.findMediaOrThrow(id);
+    if (!PackageStreamService.supports(media)) {
+      throw new BadRequestException('Only uploaded H5P packages have a video to send to Stream');
+    }
+    this.packageStream.start(media, true);
+    return { media_id: id, status: 'UPLOADING' };
   }
 
   /**

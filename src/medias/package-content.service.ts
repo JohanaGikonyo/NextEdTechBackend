@@ -76,7 +76,7 @@ export class PackageContentService {
   /** How to launch the package, plus its main video (used for the thumbnail). */
   async describe(media: PackageMedia): Promise<PackageDescription & { video: string | null }> {
     const index = await this.ensureIndex(media);
-    const text = (name: string) => this.readText(media.id, index, name);
+    const text = (name: string) => this.readText(index, name);
     const launch = await describeLaunchEntries(media, index.entries, text);
     return { ...launch, video: await findMainVideoEntries(media.type, index.entries, text) };
   }
@@ -102,7 +102,7 @@ export class PackageContentService {
       };
     }
 
-    const data = await this.readEntry(media.id, index, entry);
+    const data = await this.readEntry(index, entry);
     return { size: data.byteLength, read: async (start, end) => data.subarray(start, end + 1) };
   }
 
@@ -161,8 +161,10 @@ export class PackageContentService {
   }
 
   /** Reads a whole file, keeping recently used ones in a size-limited memory cache. */
-  private readEntry(mediaId: string, index: PackageIndex, entry: ZipEntry): Promise<Uint8Array> {
-    const cacheKey = `${mediaId}\n${entry.name}`;
+  private readEntry(index: PackageIndex, entry: ZipEntry): Promise<Uint8Array> {
+    // Keyed by content, not lesson: H5P packages carry the same player libraries,
+    // so a library file loaded for one lesson is reused for every other lesson.
+    const cacheKey = `${entry.crc32}:${entry.size}:${entry.name}`;
     const cached = this.fileCache.get(cacheKey);
     if (cached) {
       // Move to the most recently used end.
@@ -191,9 +193,9 @@ export class PackageContentService {
     this.fileCacheSizes.delete(cacheKey);
   }
 
-  private async readText(mediaId: string, index: PackageIndex, name: string): Promise<string | null> {
+  private async readText(index: PackageIndex, name: string): Promise<string | null> {
     const entry = index.entries.get(name);
-    return entry ? new TextDecoder().decode(await this.readEntry(mediaId, index, entry)) : null;
+    return entry ? new TextDecoder().decode(await this.readEntry(index, entry)) : null;
   }
 
   private async describeLaunch(media: PackageMedia, dir: string): Promise<PackageDescription> {
@@ -274,9 +276,6 @@ export class PackageContentService {
   async evict(mediaId: string): Promise<void> {
     this.embedCache.delete(mediaId);
     this.indexCache.delete(mediaId);
-    for (const key of [...this.fileCache.keys()]) {
-      if (key.startsWith(`${mediaId}\n`)) this.forgetFile(key);
-    }
     await this.inFlight.get(mediaId)?.catch(() => undefined);
     await rm(join(this.cacheRoot, mediaId), { recursive: true, force: true });
   }

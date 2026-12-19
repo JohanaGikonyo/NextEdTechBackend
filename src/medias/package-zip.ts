@@ -14,6 +14,8 @@ export interface ZipEntry {
   /** 0 = stored, 8 = deflated. */
   method: number;
   compressedSize: number;
+  /** CRC-32 of the file's contents, as recorded in the archive. */
+  crc32: number;
   size: number;
   localHeaderOffset: number;
   encrypted: boolean;
@@ -77,6 +79,7 @@ export async function readZipIndex(read: RangeReader, archiveSize: number): Prom
     if (dir.getUint32(p, true) !== CENTRAL_SIGNATURE) throw new Error('Corrupt ZIP central directory');
     const flags = dir.getUint16(p + 8, true);
     const method = dir.getUint16(p + 10, true);
+    const crc32 = dir.getUint32(p + 16, true);
     let compressedSize = dir.getUint32(p + 20, true);
     let size = dir.getUint32(p + 24, true);
     const nameLength = dir.getUint16(p + 28, true);
@@ -101,7 +104,7 @@ export async function readZipIndex(read: RangeReader, archiveSize: number): Prom
     }
 
     if (!name.endsWith('/')) {
-      entries.set(name, { name, method, compressedSize, size, localHeaderOffset, encrypted: (flags & 1) !== 0 });
+      entries.set(name, { name, method, crc32, compressedSize, size, localHeaderOffset, encrypted: (flags & 1) !== 0 });
     }
     p = extraEnd + commentLength;
   }

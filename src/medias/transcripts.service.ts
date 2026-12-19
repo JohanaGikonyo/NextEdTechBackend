@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { keepRunning } from '../background-jobs.js';
 import { NEON_CONNECTION } from '../database/database.module.js';
 import { CloudflareStorageService, StreamApiError, type StreamCaption } from './cloudflare-storage.service.js';
 import { PackageContentService } from './package-content.service.js';
@@ -119,6 +120,7 @@ export class TranscriptsService {
       .catch((error: unknown) => this.logger.error(`Transcript failed for ${media.id}`, error as Error))
       .finally(() => this.inFlight.delete(media.id));
     this.inFlight.set(media.id, job);
+    keepRunning(job);
   }
 
   private async generate(media: TranscribableMedia): Promise<void> {
